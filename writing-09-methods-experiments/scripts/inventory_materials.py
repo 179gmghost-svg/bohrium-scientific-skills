@@ -396,6 +396,70 @@ def extract_pdf_text_safe(path: Path) -> Tuple[Optional[str], Optional[str]]:
     return None, "no_pdf_extractor_available"
 
 
+
+def extract_docx_text_stdlib(path: Path) -> Tuple[Optional[str], Optional[str]]:
+    import zipfile, xml.etree.ElementTree as ET
+    try:
+        with zipfile.ZipFile(path) as zf:
+            if "word/document.xml" not in zf.namelist():
+                return None, "missing_word_document_xml"
+            root = ET.fromstring(zf.read("word/document.xml"))
+            paras = []
+            for pnode in root.iter():
+                if pnode.tag.endswith("}p"):
+                    texts = [t.text for t in pnode.iter() if t.tag.endswith("}t") and t.text]
+                    if texts:
+                        paras.append("".join(texts))
+            return "\n".join(paras), None
+    except Exception as e:
+        return None, f"docx_error: {e}"
+
+
+def extract_xlsx_text_stdlib(path: Path) -> Tuple[Optional[str], Optional[str]]:
+    import zipfile, xml.etree.ElementTree as ET
+    try:
+        with zipfile.ZipFile(path) as zf:
+            shared = []
+            if "xl/sharedStrings.xml" in zf.namelist():
+                sroot = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in sroot.iter():
+                    if si.tag.endswith("}si"):
+                        shared.append("".join(t.text or "" for t in si.iter() if t.tag.endswith("}t")))
+            lines = []
+            for name in sorted(zf.namelist()):
+                if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"):
+                    root = ET.fromstring(zf.read(name))
+                    for row in root.iter():
+                        if row.tag.endswith("}row"):
+                            vals = []
+                            for c in row:
+                                if not c.tag.endswith("}c"):
+                                    continue
+                                ctype = c.attrib.get("t", "")
+                                vnode = next((ch for ch in c if ch.tag.endswith("}v")), None)
+                                if vnode is not None and vnode.text is not None:
+                                    if ctype == "s" and vnode.text.isdigit() and int(vnode.text) < len(shared):
+                                        vals.append(shared[int(vnode.text)])
+                                    else:
+                                        vals.append(vnode.text)
+                            if vals:
+                                lines.append(", ".join(vals))
+            return "\n".join(lines), None
+    except Exception as e:
+        return None, f"xlsx_error: {e}"
+
+
+def extract_bib_keys(text: str) -> List[str]:
+    return sorted(set(re.findall(r"@[A-Za-z]+\s*\{\s*([^,\s]+)\s*,", text)))
+
+
+def collect_numeric_tokens(text: str) -> set:
+    return {
+        normalize_value_for_compare(tok)
+        for tok in re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", text)
+    }
+
+
 def detect_conflicts(all_params: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     by_canon: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for p in all_params:
@@ -446,6 +510,8 @@ def scan_directory(input_dir: Path) -> Dict[str, Any]:
     all_commands: List[Dict[str, Any]] = []
     all_seeds: List[Dict[str, Any]] = []
     all_imports: set[str] = set()
+    all_bib_keys: set[str] = set()
+    all_source_numbers: set[str] = set()
 
     for root, dirs, filenames in os.walk(input_dir):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
@@ -477,6 +543,22 @@ def scan_directory(input_dir: Path) -> Dict[str, Any]:
                     all_env.extend(sig["env_specs"])
                     all_datasets.extend(sig["datasets"])
                     meta["char_count"] = len(pdf_text or "")
+                    all_source_numbers.update(collect_numeric_tokens(pdf_text or ""))
+                files_meta.append(meta)
+                continue
+            if ext in (".docx", ".xlsx"):
+                doc_text, err = extract_docx_text_stdlib(fpath) if ext == ".docx" else extract_xlsx_text_stdlib(fpath)
+                if err:
+                    meta["status"] = "unreadable"
+                    meta["error"] = err
+                    unreadable_files.append({"path": rel_path, "reason": err})
+                else:
+                    sig = extract_text_signals(rel_path, doc_text or "", ext.lstrip(".") + "_text")
+                    all_params.extend(sig["params"])
+                    all_env.extend(sig["env_specs"])
+                    all_datasets.extend(sig["datasets"])
+                    all_source_numbers.update(collect_numeric_tokens(doc_text or ""))
+                    meta["char_count"] = len(doc_text or "")
                 files_meta.append(meta)
                 continue
 
@@ -505,6 +587,9 @@ def scan_directory(input_dir: Path) -> Dict[str, Any]:
                 continue
 
             meta["line_count"] = len(text.splitlines())
+            all_source_numbers.update(collect_numeric_tokens(text))
+            if ext == ".bib":
+                all_bib_keys.update(extract_bib_keys(text))
 
             if ext == ".json":
                 try:
@@ -640,6 +725,9 @@ def scan_directory(input_dir: Path) -> Dict[str, Any]:
         "commands": all_commands,
         "seeds": all_seeds,
         "python_imports": sorted(all_imports),
+        "bib_keys": sorted(all_bib_keys),
+        "source_numbers_sample_count": len(all_source_numbers),
+        "source_numbers": sorted(all_source_numbers)[:2000],
     }
 
 

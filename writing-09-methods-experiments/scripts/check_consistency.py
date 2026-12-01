@@ -162,6 +162,22 @@ def extract_prose_params(text: str) -> List[Dict[str, Any]]:
     return found
 
 
+
+def read_manuscript_text(path: Path) -> str:
+    if path.suffix.lower() == ".docx":
+        import zipfile, xml.etree.ElementTree as ET
+        with zipfile.ZipFile(path) as zf:
+            root = ET.fromstring(zf.read("word/document.xml"))
+            paras = []
+            for pnode in root.iter():
+                if pnode.tag.endswith("}p"):
+                    texts = [t.text for t in pnode.iter() if t.tag.endswith("}t") and t.text]
+                    if texts:
+                        paras.append("".join(texts))
+            return "\n".join(paras)
+    return path.read_text(encoding="utf-8")
+
+
 def run_audit(
     manuscript_text: str,
     inventory: Dict[str, Any],
@@ -282,6 +298,24 @@ def run_audit(
                         "message": f"Evidence entry references '{sf}', which was not found in scanned input files.",
                     })
 
+
+    # 7. LaTeX citation verification against discovered .bib keys (when .bib files exist)
+    known_bib = set(inventory.get("bib_keys", []))
+    if known_bib:
+        cited_keys = []
+        for grp in re.findall(r"\\cite[a-zA-Z*]*\{([^}]+)\}", manuscript_text):
+            for k in grp.split(","):
+                if k.strip():
+                    cited_keys.append(k.strip())
+        for ck in sorted(set(cited_keys)):
+            if ck not in known_bib:
+                issues.append({
+                    "severity": "critical",
+                    "code": "INVALID_CITATION",
+                    "parameter": ck,
+                    "message": f"Citation key '{ck}' not found in any scanned .bib file.",
+                })
+
     confirm_markers = re.findall(r"\[(?:待作者确认|AUTHOR CONFIRMATION NEEDED|MISSING|NEEDS_CONFIRMATION)[^\]]*\]", manuscript_text)
 
     critical_count = sum(1 for i in issues if i["severity"] == "critical")
@@ -349,7 +383,7 @@ def main() -> int:
     parser.add_argument("--checklist-out", default="", help="Optional path to write author_confirmation_checklist.md.")
     args = parser.parse_args()
 
-    ms_text = Path(args.manuscript).read_text(encoding="utf-8")
+    ms_text = read_manuscript_text(Path(args.manuscript))
     inv = json.loads(Path(args.inventory).read_text(encoding="utf-8"))
     ev = json.loads(Path(args.evidence).read_text(encoding="utf-8")) if args.evidence and Path(args.evidence).exists() else None
 

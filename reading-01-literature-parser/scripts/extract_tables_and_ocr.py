@@ -149,6 +149,21 @@ def render_page_png(pdf_path: Path, page_num: int, out_png: Path, dpi: int = 300
     return "pdftoppm_not_available"
 
 
+def resolve_ocr_lang(requested: str) -> str:
+    if requested != "auto":
+        return requested
+    if not shutil.which("tesseract"):
+        return "eng"
+    try:
+        res = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True, timeout=10, check=False)
+        langs = {ln.strip() for ln in (res.stdout + "\n" + res.stderr).splitlines() if ln.strip()}
+        if "chi_sim" in langs and "eng" in langs:
+            return "chi_sim+eng"
+    except Exception:
+        pass
+    return "eng"
+
+
 def run_tesseract_tsv(png_path: Path, lang: str = "eng") -> Dict[str, Any]:
     if not shutil.which("tesseract"):
         return {"status": "unavailable", "error": "tesseract not installed"}
@@ -216,7 +231,7 @@ def main() -> int:
     parser.add_argument("--pdf", required=True, help="Input PDF path.")
     parser.add_argument("--preflight", required=True, help="Path to preflight.json.")
     parser.add_argument("--out-dir", required=True, help="Output directory.")
-    parser.add_argument("--ocr-lang", default="eng", help="Tesseract language code (e.g. eng or chi_sim+eng).")
+    parser.add_argument("--ocr-lang", default="auto", help="Tesseract language code (auto, eng, chi_sim+eng).")
     parser.add_argument("--force-ocr-pages", default="", help="Comma-separated 1-based page numbers to force OCR.")
     args = parser.parse_args()
 
@@ -243,7 +258,7 @@ def main() -> int:
         if r_err:
             ocr_results.append({"pdf_page": pno, "status": "render_failed", "error": r_err})
             continue
-        ocr = run_tesseract_tsv(png_path, lang=args.ocr_lang)
+        ocr = run_tesseract_tsv(png_path, lang=resolve_ocr_lang(args.ocr_lang))
         ocr["pdf_page"] = pno
         ocr["render_png"] = str(png_path)
         ocr_results.append(ocr)

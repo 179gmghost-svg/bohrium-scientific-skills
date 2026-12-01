@@ -161,18 +161,24 @@ def order_lines_band_aware(lines: List[Dict[str, Any]], gutter_x: Optional[float
     return ordered
 
 
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
+
+
 def join_lines_dehyphenate(lines: List[Dict[str, Any]]) -> str:
-    parts: List[str] = []
+    result = ""
     for ln in lines:
         t = ln["text"].strip()
         if not t:
             continue
-        if parts and parts[-1].endswith("-") and re.match(r"^[a-z]", t):
-            # Remove soft line-break hyphen
-            parts[-1] = parts[-1][:-1] + t
+        if not result:
+            result = t
+        elif result.endswith("-") and re.match(r"^[a-z]", t):
+            result = result[:-1] + t
+        elif CJK_CHAR_RE.search(result[-1]) and CJK_CHAR_RE.search(t[0]):
+            result = result + t
         else:
-            parts.append(t)
-    return " ".join(parts)
+            result = result + " " + t
+    return result
 
 
 def merge_lines_into_blocks(ordered_lines: List[Dict[str, Any]], body_font_size: float) -> List[Dict[str, Any]]:
@@ -344,6 +350,36 @@ def parse_pdf_layout(pdf_path: Path, preflight: Dict[str, Any]) -> Dict[str, Any
                     if current_section is not None:
                         current_section["block_ids"].append(bid)
 
+    # Link cross-column / cross-page paragraph continuations
+    for i in range(len(all_blocks) - 1):
+        b1, b2 = all_blocks[i], all_blocks[i + 1]
+        if b1["type"] == "paragraph" and b2["type"] == "paragraph":
+            crossed = (b1["column"] != b2["column"]) or (b1["pdf_page"] != b2["pdf_page"])
+            if crossed and not re.search(r"[.!?。！？:：;；]\s*$", b1["text"]):
+                if re.match(r"^[a-z\u4e00-\u9fff]", b2["text"]):
+                    b1["continues_to"] = b2["block_id"]
+                    b2["continued_from"] = b1["block_id"]
+
+    # Extract structured bibliography entries when inside References / 参考文献 section
+    references: List[Dict[str, Any]] = []
+    in_refs = False
+    for b in all_blocks:
+        if b["type"] == "heading":
+            in_refs = bool(re.match(r"^(?:\d+\.?\s*)?(?:references|bibliography|参考文献)\b", b["text"].strip(), re.IGNORECASE))
+            continue
+        if in_refs and b["type"] == "paragraph":
+            if re.match(r"^(?:appendix|附录)\b", b["text"].strip(), re.IGNORECASE):
+                in_refs = False
+                continue
+            ref_m = re.match(r"^(\[\d+\]|\d+\.)\s*(.+)", b["text"])
+            references.append({
+                "ref_label": ref_m.group(1) if ref_m else f"R{len(references)+1}",
+                "block_id": b["block_id"],
+                "pdf_page": b["pdf_page"],
+                "bbox": b["bbox"],
+                "text": b["text"],
+            })
+
     return {
         "source_pdf": str(pdf_path),
         "body_font_size_median": body_fs,
@@ -352,6 +388,7 @@ def parse_pdf_layout(pdf_path: Path, preflight: Dict[str, Any]) -> Dict[str, Any
         "blocks": all_blocks,
         "captions": captions,
         "equations": equations,
+        "references": references,
         "headers_footers": headers_footers,
         "footnotes": footnotes,
     }
